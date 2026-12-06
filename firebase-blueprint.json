@@ -1,0 +1,115 @@
+{
+  "entities": {
+    "Outlet": {
+      "title": "Merchant Outlet",
+      "description": "A physical retail store or merchant location tracked in PayChime.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "name": { "type": "string", "description": "Display name of the store outlet." },
+        "code": { "type": "string", "description": "Short unique outlet code (e.g. BLR-01)." },
+        "city": { "type": "string", "description": "City where the outlet operates." },
+        "address": { "type": "string", "description": "Street address of the outlet." },
+        "gstin": { "type": "string", "description": "GST/Tax registration number for invoicing." },
+        "defaultTaxRateBps": { "type": "integer", "description": "Default tax rate in basis points (e.g., 1800 = 18%)." },
+        "active": { "type": "boolean", "description": "Whether the outlet is active for live alerts." },
+        "posPrinterName": { "type": "string", "description": "Paired Bluetooth ESC/POS thermal printer name." },
+        "posPrinterAddress": { "type": "string", "description": "Paired Bluetooth ESC/POS hardware address." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "name", "code", "city", "address", "gstin", "defaultTaxRateBps", "active", "createdAt", "updatedAt"]
+    },
+    "PaymentTransaction": {
+      "title": "UPI Payment Transaction",
+      "description": "A captured UPI payment event logged from notification listener, offline sync, or manual entry.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "outletId": { "type": "string", "description": "Outlet identifier where payment was received." },
+        "outletName": { "type": "string", "description": "Denormalized outlet name." },
+        "amountPaise": { "type": "integer", "description": "Payment amount in paise (minor currency units)." },
+        "currency": { "type": "string", "description": "ISO currency code (default INR)." },
+        "payerName": { "type": "string", "description": "Name of the customer who paid." },
+        "payerVpa": { "type": "string", "description": "Optional customer UPI VPA handle." },
+        "upiApp": { "type": "string", "description": "Source UPI app (Google Pay, PhonePe, Paytm, BHIM, etc.)." },
+        "utrNumber": { "type": "string", "description": "UPI Transaction Reference / UTR number." },
+        "rawSnippet": { "type": "string", "description": "Optional sanitized notification text snippet." },
+        "status": { "type": "string", "enum": ["SUCCESS", "RECONCILED", "REFUNDED"], "description": "Transaction lifecycle status." },
+        "sourceMode": { "type": "string", "enum": ["NOTIFICATION", "MANUAL", "OFFLINE_SYNC", "TEST_ALERT"], "description": "Origin of the captured payment." },
+        "invoiceId": { "type": "string", "description": "Optional linked TaxInvoice document ID." },
+        "accountingProvider": { "type": "string", "enum": ["NONE", "QUICKBOOKS", "XERO"], "description": "External accounting software synced to." },
+        "accountingExternalId": { "type": "string", "description": "External QuickBooks or Xero receipt/invoice ID." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "outletId", "outletName", "amountPaise", "currency", "payerName", "upiApp", "utrNumber", "status", "sourceMode", "createdAt", "updatedAt"]
+    },
+    "TaxInvoice": {
+      "title": "Automated Tax Invoice",
+      "description": "GST/VAT tax invoice generated from merchant UPI payments.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "invoiceNumber": { "type": "string", "description": "Sequential invoice number (e.g. INV-2026-0001)." },
+        "outletId": { "type": "string", "description": "Issuing outlet ID." },
+        "outletName": { "type": "string", "description": "Issuing outlet name." },
+        "outletGstin": { "type": "string", "description": "Optional issuing outlet GSTIN." },
+        "customerName": { "type": "string", "description": "Billed customer name." },
+        "customerGstin": { "type": "string", "description": "Optional customer GSTIN." },
+        "subtotalPaise": { "type": "integer", "description": "Taxable base amount in paise." },
+        "taxRateBps": { "type": "integer", "description": "Total tax rate in basis points." },
+        "cgstPaise": { "type": "integer", "description": "Central GST component in paise." },
+        "sgstPaise": { "type": "integer", "description": "State GST component in paise." },
+        "igstPaise": { "type": "integer", "description": "Integrated GST component in paise." },
+        "totalPaise": { "type": "integer", "description": "Grand total invoice amount in paise." },
+        "taxMode": { "type": "string", "enum": ["INTRA_STATE", "INTER_STATE"], "description": "GST tax split mode." },
+        "status": { "type": "string", "enum": ["ISSUED", "SYNCED", "VOID"], "description": "Invoice status." },
+        "transactionId": { "type": "string", "description": "Optional source PaymentTransaction ID." },
+        "accountingProvider": { "type": "string", "enum": ["NONE", "QUICKBOOKS", "XERO"], "description": "Accounting platform reconciled to." },
+        "accountingExternalId": { "type": "string", "description": "External QuickBooks or Xero invoice ID." },
+        "notes": { "type": "string", "description": "Optional invoice notes." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "invoiceNumber", "outletId", "outletName", "customerName", "subtotalPaise", "taxRateBps", "cgstPaise", "sgstPaise", "igstPaise", "totalPaise", "taxMode", "status", "createdAt", "updatedAt"]
+    },
+    "AccountingSyncLog": {
+      "title": "Accounting Sync Log",
+      "description": "Audit log of QuickBooks and Xero API syncs and reconciliation exports.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "provider": { "type": "string", "enum": ["QUICKBOOKS", "XERO"], "description": "Target accounting software." },
+        "action": { "type": "string", "description": "Reconciliation action performed." },
+        "outletId": { "type": "string", "description": "Optional scoped outlet ID." },
+        "outletName": { "type": "string", "description": "Outlet scope label." },
+        "recordCount": { "type": "integer", "description": "Number of transactions or invoices processed." },
+        "totalAmountPaise": { "type": "integer", "description": "Aggregate monetary value reconciled in paise." },
+        "status": { "type": "string", "enum": ["SUCCESS", "FAILED", "EXPORTED"], "description": "Outcome of the sync operation." },
+        "externalReference": { "type": "string", "description": "Optional external batch or API reference ID." },
+        "message": { "type": "string", "description": "Human-readable outcome summary." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "provider", "action", "outletName", "recordCount", "totalAmountPaise", "status", "message", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/outlets/{outletId}": {
+      "schema": { "$ref": "#/entities/Outlet" },
+      "description": "Merchant store outlets owned by the authenticated business owner."
+    },
+    "/users/{userId}/transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/PaymentTransaction" },
+      "description": "UPI payment transaction ledger owned by the authenticated business owner."
+    },
+    "/users/{userId}/invoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/TaxInvoice" },
+      "description": "Automated GST tax invoices owned by the authenticated business owner."
+    },
+    "/users/{userId}/sync_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AccountingSyncLog" },
+      "description": "Immutable audit trail of QuickBooks and Xero sync operations."
+    }
+  }
+}

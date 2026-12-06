@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">PayChime</string>
+    <string name="upi_listener_service_label">PayChime UPI Soundbox Listener</string>
+    <string name="nav_dashboard">Dashboard</string>
+    <string name="nav_ledger">Ledger</string>
+    <string name="nav_invoicing">Invoicing</string>
+    <string name="nav_settings">Settings</string>
+    <string name="auth_title">PayChime Merchant</string>
+    <string name="auth_subtitle">Instant UPI payment voice alerts, multi-outlet analytics, GST invoicing, and QuickBooks or Xero reconciliation.</string>
+    <string name="sign_in_google">Sign in with Google</string>
+    <string name="soundbox_active">Soundbox Listening</string>
+    <string name="soundbox_needs_access">Enable UPI Notification Access</string>
+    <string name="offline_mode_banner">Offline Mode — Capturing &amp; queueing payments locally</string>
+    <string name="test_alert_button">Test Soundbox Alert</string>
+</resources>

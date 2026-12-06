@@ -1,0 +1,6 @@
+{
+  "name": "PayChime",
+  "description": "UPI payment soundbox with instant voice and custom audio alerts, offline transaction logging, multi-outlet revenue analytics, POS hardware compatibility, QuickBooks and Xero accounting sync, and automated invoicing with tax calculation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

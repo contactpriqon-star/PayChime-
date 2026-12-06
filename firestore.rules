@@ -1,0 +1,199 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny all access
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // --- Entity Validation Blueprints (Anti-Update-Gap) ---
+
+    function isValidOutlet(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId.size() <= 128 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.code is string && data.code.size() >= 1 && data.code.size() <= 24 &&
+             data.city is string && data.city.size() >= 1 && data.city.size() <= 60 &&
+             data.address is string && data.address.size() <= 200 &&
+             data.gstin is string && data.gstin.size() <= 20 &&
+             data.defaultTaxRateBps is int && data.defaultTaxRateBps >= 0 && data.defaultTaxRateBps <= 5000 &&
+             data.active is bool &&
+             (!('posPrinterName' in data) || data.posPrinterName == null || (data.posPrinterName is string && data.posPrinterName.size() <= 80)) &&
+             (!('posPrinterAddress' in data) || data.posPrinterAddress == null || (data.posPrinterAddress is string && data.posPrinterAddress.size() <= 40)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidTransaction(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId.size() <= 128 &&
+             data.outletId is string && data.outletId.size() >= 1 && data.outletId.size() <= 128 &&
+             data.outletName is string && data.outletName.size() >= 1 && data.outletName.size() <= 80 &&
+             data.amountPaise is int && data.amountPaise > 0 && data.amountPaise <= 10000000000 &&
+             data.currency is string && data.currency.size() >= 3 && data.currency.size() <= 6 &&
+             data.payerName is string && data.payerName.size() >= 1 && data.payerName.size() <= 100 &&
+             data.upiApp is string && data.upiApp.size() >= 1 && data.upiApp.size() <= 40 &&
+             data.utrNumber is string && data.utrNumber.size() >= 1 && data.utrNumber.size() <= 64 &&
+             data.status is string && data.status in ['SUCCESS', 'RECONCILED', 'REFUNDED'] &&
+             data.sourceMode is string && data.sourceMode in ['NOTIFICATION', 'MANUAL', 'OFFLINE_SYNC', 'TEST_ALERT'] &&
+             (!('payerVpa' in data) || data.payerVpa == null || (data.payerVpa is string && data.payerVpa.size() <= 100)) &&
+             (!('rawSnippet' in data) || data.rawSnippet == null || (data.rawSnippet is string && data.rawSnippet.size() <= 300)) &&
+             (!('invoiceId' in data) || data.invoiceId == null || (data.invoiceId is string && data.invoiceId.size() <= 128)) &&
+             (!('accountingProvider' in data) || data.accountingProvider == null || (data.accountingProvider is string && data.accountingProvider in ['NONE', 'QUICKBOOKS', 'XERO'])) &&
+             (!('accountingExternalId' in data) || data.accountingExternalId == null || (data.accountingExternalId is string && data.accountingExternalId.size() <= 128)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidInvoice(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId.size() <= 128 &&
+             data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 40 &&
+             data.outletId is string && data.outletId.size() >= 1 && data.outletId.size() <= 128 &&
+             data.outletName is string && data.outletName.size() >= 1 && data.outletName.size() <= 80 &&
+             data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100 &&
+             data.subtotalPaise is int && data.subtotalPaise >= 0 && data.subtotalPaise <= 10000000000 &&
+             data.taxRateBps is int && data.taxRateBps >= 0 && data.taxRateBps <= 5000 &&
+             data.cgstPaise is int && data.cgstPaise >= 0 && data.cgstPaise <= 10000000000 &&
+             data.sgstPaise is int && data.sgstPaise >= 0 && data.sgstPaise <= 10000000000 &&
+             data.igstPaise is int && data.igstPaise >= 0 && data.igstPaise <= 10000000000 &&
+             data.totalPaise is int && data.totalPaise > 0 && data.totalPaise <= 10000000000 &&
+             data.taxMode is string && data.taxMode in ['INTRA_STATE', 'INTER_STATE'] &&
+             data.status is string && data.status in ['ISSUED', 'SYNCED', 'VOID'] &&
+             (!('outletGstin' in data) || data.outletGstin == null || (data.outletGstin is string && data.outletGstin.size() <= 20)) &&
+             (!('customerGstin' in data) || data.customerGstin == null || (data.customerGstin is string && data.customerGstin.size() <= 20)) &&
+             (!('transactionId' in data) || data.transactionId == null || (data.transactionId is string && data.transactionId.size() <= 128)) &&
+             (!('accountingProvider' in data) || data.accountingProvider == null || (data.accountingProvider is string && data.accountingProvider in ['NONE', 'QUICKBOOKS', 'XERO'])) &&
+             (!('accountingExternalId' in data) || data.accountingExternalId == null || (data.accountingExternalId is string && data.accountingExternalId.size() <= 128)) &&
+             (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 250)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidSyncLog(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId.size() <= 128 &&
+             data.provider is string && data.provider in ['QUICKBOOKS', 'XERO'] &&
+             data.action is string && data.action.size() >= 1 && data.action.size() <= 60 &&
+             data.outletName is string && data.outletName.size() >= 1 && data.outletName.size() <= 80 &&
+             data.recordCount is int && data.recordCount >= 0 && data.recordCount <= 10000 &&
+             data.totalAmountPaise is int && data.totalAmountPaise >= 0 && data.totalAmountPaise <= 10000000000 &&
+             data.status is string && data.status in ['SUCCESS', 'FAILED', 'EXPORTED'] &&
+             data.message is string && data.message.size() <= 300 &&
+             (!('outletId' in data) || data.outletId == null || (data.outletId is string && data.outletId.size() <= 128)) &&
+             (!('externalReference' in data) || data.externalReference == null || (data.externalReference is string && data.externalReference.size() <= 128)) &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    // --- User-Scoped Merchant Collections ---
+    match /users/{userId} {
+      // User-scoped subcollections inherit {userId} ownership isolation
+
+      match /outlets/{outletId} {
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(outletId);
+        allow create: if isOwner(userId) &&
+                         isValidId(outletId) &&
+                         incoming().keys().hasAll(['userId', 'name', 'code', 'city', 'address', 'gstin', 'defaultTaxRateBps', 'active', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'name', 'code', 'city', 'address', 'gstin', 'defaultTaxRateBps', 'active', 'posPrinterName', 'posPrinterAddress', 'createdAt', 'updatedAt']) &&
+                         isValidOutlet(incoming(), userId);
+        allow update: if isOwner(userId) &&
+                         isValidId(outletId) &&
+                         isValidOutlet(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           // Action: Edit outlet details & POS printer config
+                           incoming().diff(existing()).affectedKeys().hasOnly(['name', 'code', 'city', 'address', 'gstin', 'defaultTaxRateBps', 'active', 'posPrinterName', 'posPrinterAddress', 'updatedAt'])
+                         );
+        allow delete: if isOwner(userId) && isValidId(outletId);
+      }
+
+      match /transactions/{transactionId} {
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(transactionId);
+        allow create: if isOwner(userId) &&
+                         isValidId(transactionId) &&
+                         incoming().keys().hasAll(['userId', 'outletId', 'outletName', 'amountPaise', 'currency', 'payerName', 'upiApp', 'utrNumber', 'status', 'sourceMode', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'outletId', 'outletName', 'amountPaise', 'currency', 'payerName', 'payerVpa', 'upiApp', 'utrNumber', 'rawSnippet', 'status', 'sourceMode', 'invoiceId', 'accountingProvider', 'accountingExternalId', 'createdAt', 'updatedAt']) &&
+                         isValidTransaction(incoming(), userId);
+        allow update: if isOwner(userId) &&
+                         isValidId(transactionId) &&
+                         isValidTransaction(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().amountPaise == existing().amountPaise &&
+                         incoming().utrNumber == existing().utrNumber &&
+                         existing().status != 'REFUNDED' &&
+                         (
+                           // Action 1: Link generated invoice
+                           incoming().diff(existing()).affectedKeys().hasOnly(['invoiceId', 'updatedAt']) ||
+                           // Action 2: Reconcile with QuickBooks or Xero
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'accountingProvider', 'accountingExternalId', 'updatedAt']) ||
+                           // Action 3: Reassign outlet or mark refunded
+                           incoming().diff(existing()).affectedKeys().hasOnly(['outletId', 'outletName', 'status', 'updatedAt'])
+                         );
+        allow delete: if isOwner(userId) && isValidId(transactionId);
+      }
+
+      match /invoices/{invoiceId} {
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(invoiceId);
+        allow create: if isOwner(userId) &&
+                         isValidId(invoiceId) &&
+                         incoming().keys().hasAll(['userId', 'invoiceNumber', 'outletId', 'outletName', 'customerName', 'subtotalPaise', 'taxRateBps', 'cgstPaise', 'sgstPaise', 'igstPaise', 'totalPaise', 'taxMode', 'status', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'invoiceNumber', 'outletId', 'outletName', 'outletGstin', 'customerName', 'customerGstin', 'subtotalPaise', 'taxRateBps', 'cgstPaise', 'sgstPaise', 'igstPaise', 'totalPaise', 'taxMode', 'status', 'transactionId', 'accountingProvider', 'accountingExternalId', 'notes', 'createdAt', 'updatedAt']) &&
+                         isValidInvoice(incoming(), userId);
+        allow update: if isOwner(userId) &&
+                         isValidId(invoiceId) &&
+                         isValidInvoice(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().invoiceNumber == existing().invoiceNumber &&
+                         incoming().totalPaise == existing().totalPaise &&
+                         existing().status != 'VOID' &&
+                         (
+                           // Action 1: Reconcile invoice with accounting API
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'accountingProvider', 'accountingExternalId', 'updatedAt']) ||
+                           // Action 2: Void invoice or update notes
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt'])
+                         );
+        allow delete: if isOwner(userId) && isValidId(invoiceId);
+      }
+
+      match /sync_logs/{logId} {
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow create: if isOwner(userId) &&
+                         isValidId(logId) &&
+                         incoming().keys().hasAll(['userId', 'provider', 'action', 'outletName', 'recordCount', 'totalAmountPaise', 'status', 'message', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'provider', 'action', 'outletId', 'outletName', 'recordCount', 'totalAmountPaise', 'status', 'externalReference', 'message', 'createdAt']) &&
+                         isValidSyncLog(incoming(), userId);
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(logId);
+      }
+    }
+  }
+}
