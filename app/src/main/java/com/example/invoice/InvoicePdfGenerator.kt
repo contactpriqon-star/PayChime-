@@ -1,5 +1,6 @@
 package com.example.invoice
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -257,11 +258,12 @@ object InvoicePdfGenerator {
                 if (!recipientEmail.isNullOrBlank()) {
                     putExtra(Intent.EXTRA_EMAIL, arrayOf(recipientEmail.trim()))
                 }
+                clipData = ClipData.newRawUri(pdfFile.name, contentUri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
 
             val chooser = Intent.createChooser(emailIntent, "Email PDF Invoice ${invoice.invoiceNumber}").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(chooser)
             Result.success(pdfFile.name)

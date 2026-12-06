@@ -111,6 +111,7 @@ fun DashboardScreen(
     val analytics by viewModel.analytics.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val offlineQueue by viewModel.offlineQueue.collectAsStateWithLifecycle()
+    val syncCacheSummary by viewModel.syncCacheSummary.collectAsStateWithLifecycle()
     val isOffline by viewModel.effectiveOfflineMode.collectAsStateWithLifecycle()
     val hasNotifAccess by viewModel.notificationAccessGranted.collectAsStateWithLifecycle()
 
@@ -278,8 +279,10 @@ fun DashboardScreen(
                 }
             }
 
-            // 2. Offline Mode & Pending Queue Sync Banner
-            if (isOffline || offlineQueue.isNotEmpty()) {
+            // 2. Offline Mode & DataStore Pending Sync Status Banner
+            val pendingFsCount = maxOf(offlineQueue.size, syncCacheSummary.pendingFirestoreCount)
+            val pendingAccCount = syncCacheSummary.pendingAccountingCount + syncCacheSummary.failedCount
+            if (isOffline || pendingFsCount > 0 || pendingAccCount > 0) {
                 item {
                     Surface(
                         shape = RoundedCornerShape(16.dp),
@@ -294,29 +297,29 @@ fun DashboardScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.CloudOff,
-                                contentDescription = "Offline status",
+                                contentDescription = "Offline sync status",
                                 tint = StatusOfflineAmber,
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = if (isOffline) "Offline Mode Active" else "Pending Offline Queue",
+                                    text = if (isOffline) "Offline Mode • DataStore Cache Active" else "Pending Cloud & Accounting Sync",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onSurface,
                                 )
                                 Text(
-                                    text = "${offlineQueue.size} payment(s) stored locally. Alerts continue offline.",
+                                    text = "$pendingFsCount Firestore pending • $pendingAccCount QuickBooks/Xero pending. Voice alerts continue offline.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            if (offlineQueue.isNotEmpty() && !isOffline) {
+                            if ((pendingFsCount > 0 || pendingAccCount > 0) && !isOffline) {
                                 FilledTonalButton(
                                     onClick = { viewModel.flushOfflineQueueNow() },
                                     modifier = Modifier.testTag("sync_offline_queue_button"),
                                 ) {
                                     Icon(Icons.Filled.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
-                                    Text("Sync")
+                                    Text("Sync All")
                                 }
                             }
                         }

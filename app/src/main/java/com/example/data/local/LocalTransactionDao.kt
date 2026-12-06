@@ -95,4 +95,10 @@ interface LocalTransactionDao {
 
     @Query("DELETE FROM offline_transactions WHERE syncStatus = 'SYNCED' AND capturedAtMs < :cutoffMs")
     suspend fun pruneSyncedOlderThan(cutoffMs: Long)
+
+    @Query("DELETE FROM offline_transactions WHERE syncStatus = 'SYNCED'")
+    suspend fun clearAllSyncedMirrorRows()
+
+    @Query("DELETE FROM offline_transactions WHERE syncStatus = 'SYNCED' AND firestoreDocId NOT IN (:activeDocIds)")
+    suspend fun deleteSyncedNotIn(activeDocIds: List<String>)
 }

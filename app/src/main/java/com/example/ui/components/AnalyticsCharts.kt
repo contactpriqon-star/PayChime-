@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import com.example.tax.formatInr
 import com.example.ui.theme.MonoFontFamily
 import com.example.viewmodel.DailyBucket
+import java.util.Locale
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -424,8 +425,8 @@ fun UpiChannelDonutChart(
 private fun compactInrLabel(amountPaise: Long): String {
     val rupees = amountPaise / 100.0
     return when {
-        rupees >= 100_000.0 -> "₹${String.format("%.1fL", rupees / 100_000.0)}"
-        rupees >= 1_000.0 -> "₹${String.format("%.1fk", rupees / 1_000.0)}"
+        rupees >= 100_000.0 -> "₹${String.format(Locale.US, "%.1fL", rupees / 100_000.0)}"
+        rupees >= 1_000.0 -> "₹${String.format(Locale.US, "%.1fk", rupees / 1_000.0)}"
         else -> "₹${rupees.roundToInt()}"
     }
 }

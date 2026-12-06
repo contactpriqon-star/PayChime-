@@ -64,6 +64,7 @@ import com.example.accounting.AccountingSyncService
 import com.example.auth.GoogleAuthHelper
 import com.example.data.MerchantRepository
 import com.example.data.SettingsAndQueueStore
+import com.example.data.TransactionSyncCacheManager
 import com.example.data.model.AppThemeMode
 import com.example.data.model.SoundboxSettings
 import com.example.pos.BluetoothThermalPrinterService
@@ -82,6 +83,7 @@ import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val _pendingOAuthRedirect = MutableStateFlow<Uri?>(null)
@@ -200,10 +202,12 @@ private fun PayChimeAuthenticatedShell(
                     com.example.data.local.PayChimeDatabase.getInstance(app).localTransactionDao()
                 )
                 val settingsStore = SettingsAndQueueStore(app)
+                val syncCacheManager = TransactionSyncCacheManager(app)
                 PayChimeViewModel(
                     repository = MerchantRepository(db),
                     offlineTransactionRepository = offlineRepo,
                     settingsStore = settingsStore,
+                    syncCacheManager = syncCacheManager,
                     audioEngine = SoundboxAudioEngine(app),
                     accountingService = AccountingSyncService(settingsStore),
                     printerService = BluetoothThermalPrinterService(app),
@@ -320,11 +324,14 @@ private fun PayChimeAuthenticatedShell(
                             viewModel = viewModel,
                             userEmail = userEmail,
                             onSignOutClick = {
-                                GoogleAuthHelper.signOut(
-                                    credentialManager = credentialManager,
-                                    scope = scope,
-                                    onSignOutComplete = onSignedOut,
-                                )
+                                scope.launch {
+                                    viewModel.clearLocalSessionCaches()
+                                    GoogleAuthHelper.signOut(
+                                        credentialManager = credentialManager,
+                                        scope = scope,
+                                        onSignOutComplete = onSignedOut,
+                                    )
+                                }
                             },
                         )
                     }

@@ -11,11 +11,15 @@ import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
+import com.example.accounting.AccountingSyncService
+import com.example.data.CachedTransactionSyncStatus
 import com.example.data.MerchantRepository
 import com.example.data.SettingsAndQueueStore
+import com.example.data.TransactionSyncCacheManager
 import com.example.data.local.LocalTransactionEntity
 import com.example.data.local.OfflineTransactionRepository
 import com.example.data.local.PayChimeDatabase
+import com.example.data.model.AccountingProvider
 import com.example.data.model.ParsedUpiEvent
 import com.example.data.model.PaymentTransaction
 import com.example.pos.BluetoothThermalPrinterService
@@ -62,6 +66,8 @@ class UpiNotificationListenerService : NotificationListenerService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var audioEngine: SoundboxAudioEngine
     private lateinit var settingsStore: SettingsAndQueueStore
+    private lateinit var syncCacheManager: TransactionSyncCacheManager
+    private lateinit var accountingService: AccountingSyncService
     private lateinit var offlineRepository: OfflineTransactionRepository
     private lateinit var merchantRepository: MerchantRepository
     private lateinit var printerService: BluetoothThermalPrinterService
@@ -80,6 +86,8 @@ class UpiNotificationListenerService : NotificationListenerService() {
         super.onCreate()
         audioEngine = SoundboxAudioEngine(applicationContext)
         settingsStore = SettingsAndQueueStore(applicationContext)
+        syncCacheManager = TransactionSyncCacheManager(applicationContext)
+        accountingService = AccountingSyncService(settingsStore)
         offlineRepository = OfflineTransactionRepository(
             PayChimeDatabase.getInstance(applicationContext).localTransactionDao()
         )
@@ -141,6 +149,21 @@ class UpiNotificationListenerService : NotificationListenerService() {
                 syncStatus = LocalTransactionEntity.SYNC_STATUS_PENDING,
             )
             offlineRepository.saveOfflineTransaction(localEntity)
+            syncCacheManager.recordOfflineCaptured(
+                localId = localEntity.localId,
+                outletId = localEntity.outletId,
+                outletName = localEntity.outletName,
+                amountPaise = localEntity.amountPaise,
+                payerName = localEntity.payerName,
+                payerVpa = localEntity.payerVpa,
+                upiApp = localEntity.upiApp,
+                utrNumber = localEntity.utrNumber,
+                rawSnippet = localEntity.rawSnippet,
+                sourceMode = localEntity.sourceMode,
+                capturedAtMs = localEntity.capturedAtMs,
+                requiresAccountingSync = settings.autoSyncAccountingEnabled,
+                accountingProvider = settings.autoSyncProvider,
+            )
             SoundboxEventBus.emit(parsed)
 
             // 3. Auto-print physical ESC/POS thermal receipt if enabled and a Bluetooth printer is paired
@@ -167,7 +190,7 @@ class UpiNotificationListenerService : NotificationListenerService() {
                 )
             }
 
-            // 4. If internet is available and user is signed in, sync from Room to Firestore immediately
+            // 4. If internet is available and user is signed in, sync to Firestore and accounting platforms
             if (!isOfflineNow) {
                 syncRoomToFirestoreIfOnline()
             }
@@ -177,11 +200,98 @@ class UpiNotificationListenerService : NotificationListenerService() {
     private suspend fun syncRoomToFirestoreIfOnline() {
         val settings = settingsStore.getCurrentSettings()
         if (settings.offlineModeEnabled || !isDeviceOnline()) return
-        if (Firebase.auth.currentUser == null) return
+        val user = Firebase.auth.currentUser ?: return
 
         val res = offlineRepository.syncPendingToFirestore(merchantRepository)
+        if (res.failedTransactions.isNotEmpty()) {
+            res.failedTransactions.forEach { (localItem, errMsg) ->
+                syncCacheManager.markFirestoreSyncFailed(localItem.localId, errMsg)
+            }
+        }
         if (res.syncedCount > 0) {
+            res.syncedTransactions.forEach { (localItem, firestoreDocId) ->
+                syncCacheManager.markFirestoreSynced(
+                    localId = localItem.localId,
+                    firestoreDocId = firestoreDocId,
+                    outletId = localItem.outletId,
+                    outletName = localItem.outletName,
+                    amountPaise = localItem.amountPaise,
+                    payerName = localItem.payerName,
+                    payerVpa = localItem.payerVpa,
+                    upiApp = localItem.upiApp,
+                    utrNumber = localItem.utrNumber,
+                    rawSnippet = localItem.rawSnippet,
+                    sourceMode = localItem.sourceMode,
+                    capturedAtMs = localItem.capturedAtMs,
+                    requiresAccountingSync = settings.autoSyncAccountingEnabled,
+                    accountingProvider = settings.autoSyncProvider,
+                )
+            }
             Log.i(TAG, "Background sync pushed ${res.syncedCount} Room transaction(s) to Firestore.")
+        }
+
+        // Flush any DataStore-cached pending accounting sync records to QuickBooks / Xero under a shared lock
+        val accountingSynced = syncCacheManager.withAccountingSyncLock {
+            val pendingAccounting = syncCacheManager.getPendingAccountingSnapshot().filter {
+                it.accountingStatus == CachedTransactionSyncStatus.STATUS_PENDING
+            }
+            if (pendingAccounting.isEmpty()) return@withAccountingSyncLock 0
+
+            val grouped = pendingAccounting.groupBy { entry ->
+                AccountingProvider.entries.firstOrNull { it.name == entry.accountingProvider }
+                    ?: settings.autoSyncProvider
+            }
+            var pushedCount = 0
+            for ((provider, entries) in grouped) {
+                val txns = entries.map { it.toPaymentTransaction(user.uid) }
+                val pushRes = when (provider) {
+                    AccountingProvider.QUICKBOOKS -> accountingService.pushTransactionsToQuickBooks(txns)
+                    AccountingProvider.XERO -> accountingService.pushTransactionsToXero(txns)
+                }
+                pushRes.onSuccess { syncRes ->
+                    pushedCount += syncRes.syncedCount
+                    entries.take(syncRes.syncedCount).forEach { cached ->
+                        val docId = cached.firestoreDocId ?: cached.transactionKey
+                        merchantRepository.markTransactionReconciled(docId, provider.name, syncRes.externalReference)
+                        syncCacheManager.markAccountingSynced(docId, provider, syncRes.externalReference)
+                    }
+                    merchantRepository.addSyncLog(
+                        provider = provider.name,
+                        action = "AUTO_SYNC",
+                        outletId = txns.firstOrNull()?.outletId,
+                        outletName = txns.firstOrNull()?.outletName ?: "Outlet",
+                        recordCount = syncRes.syncedCount.toLong(),
+                        totalAmountPaise = syncRes.totalAmountPaise,
+                        status = "SUCCESS",
+                        externalReference = syncRes.externalReference,
+                        message = "Background auto-synced ${syncRes.syncedCount} payment(s) to ${provider.displayName}.",
+                    )
+                }.onFailure { err ->
+                    val reason = (err.localizedMessage ?: "Background accounting sync failed").take(220)
+                    entries.forEach { cached ->
+                        syncCacheManager.markAccountingFailed(
+                            cached.firestoreDocId ?: cached.transactionKey,
+                            provider,
+                            reason,
+                        )
+                    }
+                }
+            }
+            pushedCount
+        }
+
+        if (res.syncedCount > 0 && accountingSynced > 0) {
+            syncCacheManager.recordSyncRunResult(
+                "Background synced ${res.syncedCount} to Firestore & $accountingSynced to accounting."
+            )
+        } else if (accountingSynced > 0) {
+            syncCacheManager.recordSyncRunResult(
+                "Background synced $accountingSynced payment(s) to accounting."
+            )
+        } else if (res.syncedCount > 0) {
+            syncCacheManager.recordSyncRunResult(
+                "Background synced ${res.syncedCount} payment(s) to Firestore."
+            )
         }
     }
 

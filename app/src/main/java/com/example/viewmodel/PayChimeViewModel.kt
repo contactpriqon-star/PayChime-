@@ -10,8 +10,11 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.accounting.AccountingSyncService
 import com.example.data.AccountingTokenBundle
+import com.example.data.CachedTransactionSyncStatus
 import com.example.data.MerchantRepository
 import com.example.data.SettingsAndQueueStore
+import com.example.data.SyncCacheSummary
+import com.example.data.TransactionSyncCacheManager
 import com.example.data.local.LocalTransactionEntity
 import com.example.data.local.OfflineTransactionRepository
 import com.example.data.model.AccountingProvider
@@ -37,6 +40,7 @@ import com.example.pos.PrinterConnectionState
 import com.example.pos.ThermalPrinterDevice
 import com.example.soundbox.SoundboxAudioEngine
 import com.example.soundbox.SoundboxEventBus
+import com.example.soundbox.TtsStatusSnapshot
 import com.example.soundbox.UpiNotificationParser
 import com.example.tax.TaxCalculator
 import com.example.tax.formatInr
@@ -60,6 +64,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 data class DailyBucket(
     val label: String,
@@ -100,6 +105,7 @@ class PayChimeViewModel(
     private val repository: MerchantRepository,
     private val offlineTransactionRepository: OfflineTransactionRepository,
     private val settingsStore: SettingsAndQueueStore,
+    private val syncCacheManager: TransactionSyncCacheManager,
     private val audioEngine: SoundboxAudioEngine,
     private val accountingService: AccountingSyncService,
     private val printerService: BluetoothThermalPrinterService,
@@ -149,6 +155,8 @@ class PayChimeViewModel(
     private val _busyAction = MutableStateFlow(false)
     val busyAction: StateFlow<Boolean> = _busyAction.asStateFlow()
 
+    private val lastInvoiceSeq = AtomicInteger(0)
+
     val settings: StateFlow<SoundboxSettings> = settingsStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), SoundboxSettings())
 
@@ -157,6 +165,14 @@ class PayChimeViewModel(
 
     val offlineQueue: StateFlow<List<OfflineQueuedPayment>> = offlineTransactionRepository.pendingTransactionsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
+
+    val syncCacheSummary: StateFlow<SyncCacheSummary> = syncCacheManager.syncCacheSummaryFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), SyncCacheSummary())
+
+    val cachedSyncStatuses: StateFlow<List<CachedTransactionSyncStatus>> = syncCacheManager.cachedStatusesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
+
+    val ttsStatus: StateFlow<TtsStatusSnapshot> = audioEngine.ttsStatus
 
     val outletsState: StateFlow<UiState<List<Outlet>>> = repository.observeOutlets(currentUserId)
         .toSafeUiState("Failed to load merchant outlets")
@@ -227,7 +243,9 @@ class PayChimeViewModel(
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             _isDeviceOnline.value = true
-            viewModelScope.launch { flushOfflineQueueInternal() }
+            viewModelScope.launch {
+                flushOfflineQueueInternal(includeFailedAccountingRetries = true)
+            }
         }
 
         override fun onLost(network: Network) {
@@ -278,8 +296,8 @@ class PayChimeViewModel(
 
     private fun observeAutoFlush() {
         viewModelScope.launch {
-            combine(effectiveOfflineMode, offlineQueue) { offline, queue ->
-                !offline && queue.isNotEmpty()
+            combine(effectiveOfflineMode, offlineQueue, syncCacheSummary) { offline, queue, summary ->
+                !offline && (queue.isNotEmpty() || summary.pendingAccountingCount > 0)
             }.collect { shouldFlush ->
                 if (shouldFlush) {
                     flushOfflineQueueInternal()
@@ -307,7 +325,7 @@ class PayChimeViewModel(
         viewModelScope.launch {
             transactionsState.collect { state ->
                 val synced = (state as? UiState.Success)?.data ?: return@collect
-                if (synced.isNotEmpty()) {
+                if (synced.isNotEmpty() || !effectiveOfflineMode.value) {
                     try {
                         offlineTransactionRepository.cacheFirestoreTransactions(synced)
                     } catch (e: Exception) {
@@ -315,6 +333,15 @@ class PayChimeViewModel(
                     }
                 }
             }
+        }
+    }
+
+    suspend fun clearLocalSessionCaches() {
+        try {
+            offlineTransactionRepository.clearSyncedMirrorOnSignOut()
+            syncCacheManager.clearSyncedEntries()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed clearing local session caches on sign-out: ${e.message}")
         }
     }
 
@@ -424,6 +451,12 @@ class PayChimeViewModel(
 
     fun toggleVoiceEnabled(enabled: Boolean) {
         viewModelScope.launch { settingsStore.updateSettings { it.copy(voiceEnabled = enabled) } }
+    }
+
+    fun testVoiceAnnouncement() {
+        val cfg = settings.value
+        audioEngine.previewVoiceAnnouncement(cfg)
+        _bannerMessage.value = "Playing voice confirmation test (${cfg.voiceLanguage.displayName})."
     }
 
     fun toggleBoostVolume(enabled: Boolean) {
@@ -671,6 +704,7 @@ class PayChimeViewModel(
             )
 
             if (effectiveOfflineMode.value) {
+                val nowMs = System.currentTimeMillis()
                 val queued = OfflineQueuedPayment(
                     localId = "off_${UUID.randomUUID().toString().replace("-", "").take(10)}",
                     outletId = resolvedOutletId,
@@ -682,9 +716,24 @@ class PayChimeViewModel(
                     utrNumber = resolvedUtr,
                     rawSnippet = rawSnippet,
                     sourceMode = "OFFLINE_SYNC",
-                    capturedAtMs = System.currentTimeMillis(),
+                    capturedAtMs = nowMs,
                 )
                 offlineTransactionRepository.saveOfflineTransaction(queued)
+                syncCacheManager.recordOfflineCaptured(
+                    localId = queued.localId,
+                    outletId = resolvedOutletId,
+                    outletName = resolvedOutletName,
+                    amountPaise = amountPaise,
+                    payerName = resolvedPayer,
+                    payerVpa = queued.payerVpa,
+                    upiApp = upiApp,
+                    utrNumber = resolvedUtr,
+                    rawSnippet = rawSnippet,
+                    sourceMode = "OFFLINE_SYNC",
+                    capturedAtMs = nowMs,
+                    requiresAccountingSync = cfg.autoSyncAccountingEnabled,
+                    accountingProvider = cfg.autoSyncProvider,
+                )
                 if (cfg.autoPrintReceipt) {
                     val offlineTxn = PaymentTransaction(
                         id = queued.localId,
@@ -701,7 +750,7 @@ class PayChimeViewModel(
                     )
                     autoPrintReceiptIfConfigured(offlineTxn, targetOutlet, null)
                 }
-                _bannerMessage.value = "Soundbox announced offline & saved to Room DB for cloud sync."
+                _bannerMessage.value = "Announced offline & cached in Room + DataStore for auto-sync."
             } else {
                 val res = repository.recordTransaction(
                     outletId = resolvedOutletId,
@@ -730,6 +779,11 @@ class PayChimeViewModel(
                         sourceMode = sourceMode,
                         createdAt = Timestamp.now(),
                     )
+                    syncCacheManager.recordOnlineFirestoreSuccess(
+                        txn = createdTxn,
+                        requiresAccountingSync = cfg.autoSyncAccountingEnabled,
+                        accountingProvider = cfg.autoSyncProvider,
+                    )
                     if (cfg.autoGenerateInvoice) {
                         autoCreateInvoiceForTransaction(
                             txnId = txnId,
@@ -748,7 +802,40 @@ class PayChimeViewModel(
                     }
                     _bannerMessage.value = "Payment logged & announced on $resolvedOutletName."
                 }.onFailure { err ->
-                    _bannerMessage.value = "Saved error: ${err.localizedMessage}"
+                    // Network dropped mid-write: durably cache in Room + DataStore for automatic sync
+                    val nowMs = System.currentTimeMillis()
+                    val fallbackId = "off_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+                    offlineTransactionRepository.saveOfflineTransaction(
+                        OfflineQueuedPayment(
+                            localId = fallbackId,
+                            outletId = resolvedOutletId,
+                            outletName = resolvedOutletName,
+                            amountPaise = amountPaise,
+                            payerName = resolvedPayer,
+                            payerVpa = payerVpa?.ifBlank { null },
+                            upiApp = upiApp,
+                            utrNumber = resolvedUtr,
+                            rawSnippet = rawSnippet,
+                            sourceMode = "OFFLINE_SYNC",
+                            capturedAtMs = nowMs,
+                        )
+                    )
+                    syncCacheManager.recordOfflineCaptured(
+                        localId = fallbackId,
+                        outletId = resolvedOutletId,
+                        outletName = resolvedOutletName,
+                        amountPaise = amountPaise,
+                        payerName = resolvedPayer,
+                        payerVpa = payerVpa?.ifBlank { null },
+                        upiApp = upiApp,
+                        utrNumber = resolvedUtr,
+                        rawSnippet = rawSnippet,
+                        sourceMode = "OFFLINE_SYNC",
+                        capturedAtMs = nowMs,
+                        requiresAccountingSync = cfg.autoSyncAccountingEnabled,
+                        accountingProvider = cfg.autoSyncProvider,
+                    )
+                    _bannerMessage.value = "Connection interrupted (${err.localizedMessage ?: "offline"}). Cached locally for auto-sync."
                 }
             }
         }
@@ -780,20 +867,52 @@ class PayChimeViewModel(
     fun flushOfflineQueueNow() {
         viewModelScope.launch {
             if (effectiveOfflineMode.value) {
-                _bannerMessage.value = "Switch off Offline Mode or reconnect to sync queued payments."
+                _bannerMessage.value = "Switch off Offline Mode or reconnect to sync cached payments."
                 return@launch
             }
-            flushOfflineQueueInternal()
+            _busyAction.value = true
+            val summary = flushOfflineQueueInternal(includeFailedAccountingRetries = true)
+            _busyAction.value = false
+            if (summary != null) {
+                _bannerMessage.value = summary
+            } else {
+                _bannerMessage.value = "All cached Firestore and accounting statuses are up to date."
+            }
         }
     }
 
-    private suspend fun flushOfflineQueueInternal() {
+    private suspend fun flushOfflineQueueInternal(
+        includeFailedAccountingRetries: Boolean = false,
+    ): String? {
+        if (effectiveOfflineMode.value) return null
+        val cfg = settings.value
         val result = offlineTransactionRepository.syncPendingToFirestore(repository)
+        val outlets = (outletsState.value as? UiState.Success)?.data.orEmpty()
+
+        if (result.failedTransactions.isNotEmpty()) {
+            result.failedTransactions.forEach { (localItem, errMsg) ->
+                syncCacheManager.markFirestoreSyncFailed(localItem.localId, errMsg)
+            }
+        }
+
         if (result.syncedCount > 0) {
-            val cfg = settings.value
-            val outlets = (outletsState.value as? UiState.Success)?.data.orEmpty()
-            val syncedModels = mutableListOf<PaymentTransaction>()
             result.syncedTransactions.forEach { (localItem, firestoreDocId) ->
+                syncCacheManager.markFirestoreSynced(
+                    localId = localItem.localId,
+                    firestoreDocId = firestoreDocId,
+                    outletId = localItem.outletId,
+                    outletName = localItem.outletName,
+                    amountPaise = localItem.amountPaise,
+                    payerName = localItem.payerName,
+                    payerVpa = localItem.payerVpa,
+                    upiApp = localItem.upiApp,
+                    utrNumber = localItem.utrNumber,
+                    rawSnippet = localItem.rawSnippet,
+                    sourceMode = localItem.sourceMode,
+                    capturedAtMs = localItem.capturedAtMs,
+                    requiresAccountingSync = cfg.autoSyncAccountingEnabled,
+                    accountingProvider = cfg.autoSyncProvider,
+                )
                 if (cfg.autoGenerateInvoice) {
                     val outlet = outlets.firstOrNull { it.id == localItem.outletId }
                     autoCreateInvoiceForTransaction(
@@ -805,29 +924,95 @@ class PayChimeViewModel(
                         amountPaise = localItem.amountPaise,
                     )
                 }
-                syncedModels.add(
-                    PaymentTransaction(
-                        id = firestoreDocId,
-                        userId = currentUserId,
-                        outletId = localItem.outletId,
-                        outletName = localItem.outletName,
-                        amountPaise = localItem.amountPaise,
-                        payerName = localItem.payerName,
-                        payerVpa = localItem.payerVpa,
-                        upiApp = localItem.upiApp,
-                        utrNumber = localItem.utrNumber,
-                        rawSnippet = localItem.rawSnippet,
-                        status = "SUCCESS",
-                        sourceMode = localItem.sourceMode,
-                        createdAt = Timestamp(Date(localItem.capturedAtMs)),
+            }
+        }
+
+        val accountingSyncedCount = flushPendingAccountingCacheInternal(
+            includeFailedRetries = includeFailedAccountingRetries
+        )
+
+        if (result.syncedCount > 0 || accountingSyncedCount > 0) {
+            val parts = buildList {
+                if (result.syncedCount > 0) add("${result.syncedCount} to Firestore")
+                if (accountingSyncedCount > 0) add("$accountingSyncedCount to ${cfg.autoSyncProvider.displayName}")
+            }
+            val summaryText = "Auto-synced ${parts.joinToString(" & ")}."
+            syncCacheManager.recordSyncRunResult(summaryText)
+            _bannerMessage.value = summaryText
+            return summaryText
+        }
+        return null
+    }
+
+    private suspend fun flushPendingAccountingCacheInternal(
+        includeFailedRetries: Boolean,
+    ): Int = syncCacheManager.withAccountingSyncLock {
+        val pendingItems = syncCacheManager.getPendingAccountingSnapshot().filter { item ->
+            includeFailedRetries || item.accountingStatus == CachedTransactionSyncStatus.STATUS_PENDING
+        }
+        if (pendingItems.isEmpty()) return@withAccountingSyncLock 0
+
+        val cfg = settings.value
+        val grouped = pendingItems.groupBy { entry ->
+            AccountingProvider.entries.firstOrNull { it.name == entry.accountingProvider }
+                ?: cfg.autoSyncProvider
+        }
+
+        var totalPushed = 0
+        for ((provider, items) in grouped) {
+            val txns = items.map { it.toPaymentTransaction(currentUserId) }
+            val result = when (provider) {
+                AccountingProvider.QUICKBOOKS -> accountingService.pushTransactionsToQuickBooks(txns)
+                AccountingProvider.XERO -> accountingService.pushTransactionsToXero(txns)
+            }
+            val firstOutletId = txns.firstOrNull()?.outletId
+            val firstOutletName = txns.firstOrNull()?.outletName ?: "Outlet"
+
+            result.onSuccess { syncRes ->
+                totalPushed += syncRes.syncedCount
+                items.take(syncRes.syncedCount).forEach { cached ->
+                    val docId = cached.firestoreDocId ?: cached.transactionKey
+                    repository.markTransactionReconciled(docId, provider.name, syncRes.externalReference)
+                    syncCacheManager.markAccountingSynced(
+                        transactionKey = docId,
+                        provider = provider,
+                        externalRef = syncRes.externalReference,
                     )
+                }
+                repository.addSyncLog(
+                    provider = provider.name,
+                    action = "AUTO_SYNC",
+                    outletId = firstOutletId,
+                    outletName = firstOutletName,
+                    recordCount = syncRes.syncedCount.toLong(),
+                    totalAmountPaise = syncRes.totalAmountPaise,
+                    status = "SUCCESS",
+                    externalReference = syncRes.externalReference,
+                    message = "Auto-synced ${syncRes.syncedCount} cached payment(s) to ${provider.displayName}.",
+                )
+            }.onFailure { err ->
+                val reason = (err.localizedMessage ?: "Accounting auto-sync failed").take(220)
+                items.forEach { cached ->
+                    syncCacheManager.markAccountingFailed(
+                        transactionKey = cached.firestoreDocId ?: cached.transactionKey,
+                        provider = provider,
+                        error = reason,
+                    )
+                }
+                repository.addSyncLog(
+                    provider = provider.name,
+                    action = "AUTO_SYNC",
+                    outletId = firstOutletId,
+                    outletName = firstOutletName,
+                    recordCount = txns.size.toLong(),
+                    totalAmountPaise = txns.sumOf { it.amountPaise },
+                    status = "FAILED",
+                    externalReference = null,
+                    message = reason,
                 )
             }
-            if (cfg.autoSyncAccountingEnabled && syncedModels.isNotEmpty()) {
-                autoSyncTransactionsIfEnabled(syncedModels)
-            }
-            _bannerMessage.value = "Synced ${result.syncedCount} offline transaction(s) from Room DB to Firestore."
         }
+        totalPushed
     }
 
     // --- Outlets ---
@@ -1230,6 +1415,11 @@ class PayChimeViewModel(
 
     fun syncSingleTransactionToAccounting(txn: PaymentTransaction, provider: AccountingProvider) {
         viewModelScope.launch {
+            if (effectiveOfflineMode.value) {
+                syncCacheManager.markAccountingPending(txn, provider, "Queued offline for ${provider.displayName}")
+                _bannerMessage.value = "Device offline. Cached UTR ${txn.utrNumber} in DataStore for ${provider.displayName} auto-sync."
+                return@launch
+            }
             _busyAction.value = true
             val result = when (provider) {
                 AccountingProvider.QUICKBOOKS -> accountingService.pushTransactionsToQuickBooks(listOf(txn))
@@ -1239,6 +1429,8 @@ class PayChimeViewModel(
 
             result.onSuccess { syncRes ->
                 repository.markTransactionReconciled(txn.id, provider.name, syncRes.externalReference)
+                syncCacheManager.markAccountingSynced(txn.id, provider, syncRes.externalReference)
+                syncCacheManager.recordSyncRunResult("Synced UTR ${txn.utrNumber} to ${provider.displayName}")
                 repository.addSyncLog(
                     provider = provider.name,
                     action = "API_PUSH_SINGLE",
@@ -1252,6 +1444,7 @@ class PayChimeViewModel(
                 )
                 _bannerMessage.value = "Synced UTR ${txn.utrNumber} to ${provider.displayName}."
             }.onFailure { err ->
+                syncCacheManager.markAccountingFailed(txn.id, provider, err.localizedMessage ?: "Accounting sync failed")
                 _bannerMessage.value = err.localizedMessage ?: "Accounting sync failed."
             }
         }
@@ -1262,40 +1455,60 @@ class PayChimeViewModel(
         if (!cfg.autoSyncAccountingEnabled || txns.isEmpty()) return
 
         val provider = cfg.autoSyncProvider
-        val result = when (provider) {
-            AccountingProvider.QUICKBOOKS -> accountingService.pushTransactionsToQuickBooks(txns)
-            AccountingProvider.XERO -> accountingService.pushTransactionsToXero(txns)
+        if (effectiveOfflineMode.value) {
+            txns.forEach { syncCacheManager.markAccountingPending(it, provider, "Awaiting network reconnection") }
+            return
         }
-        val firstOutletId = txns.firstOrNull()?.outletId
-        val firstOutletName = txns.firstOrNull()?.outletName ?: "Outlet"
 
-        result.onSuccess { syncRes ->
-            txns.take(syncRes.syncedCount).forEach { txn ->
-                repository.markTransactionReconciled(txn.id, provider.name, syncRes.externalReference)
+        syncCacheManager.withAccountingSyncLock {
+            val pendingKeys = syncCacheManager.getPendingAccountingSnapshot()
+                .mapTo(mutableSetOf()) { it.firestoreDocId ?: it.transactionKey }
+            val eligibleTxns = txns.filter { it.id in pendingKeys }
+            if (eligibleTxns.isEmpty()) return@withAccountingSyncLock
+
+            val result = when (provider) {
+                AccountingProvider.QUICKBOOKS -> accountingService.pushTransactionsToQuickBooks(eligibleTxns)
+                AccountingProvider.XERO -> accountingService.pushTransactionsToXero(eligibleTxns)
             }
-            repository.addSyncLog(
-                provider = provider.name,
-                action = "AUTO_SYNC",
-                outletId = firstOutletId,
-                outletName = firstOutletName,
-                recordCount = syncRes.syncedCount.toLong(),
-                totalAmountPaise = syncRes.totalAmountPaise,
-                status = "SUCCESS",
-                externalReference = syncRes.externalReference,
-                message = "Auto-synced ${syncRes.syncedCount} payment(s) to ${provider.displayName}.",
-            )
-        }.onFailure { err ->
-            repository.addSyncLog(
-                provider = provider.name,
-                action = "AUTO_SYNC",
-                outletId = firstOutletId,
-                outletName = firstOutletName,
-                recordCount = txns.size.toLong(),
-                totalAmountPaise = txns.sumOf { it.amountPaise },
-                status = "FAILED",
-                externalReference = null,
-                message = (err.localizedMessage ?: "Auto-sync failed").take(260),
-            )
+            val firstOutletId = eligibleTxns.firstOrNull()?.outletId
+            val firstOutletName = eligibleTxns.firstOrNull()?.outletName ?: "Outlet"
+
+            result.onSuccess { syncRes ->
+                eligibleTxns.take(syncRes.syncedCount).forEach { txn ->
+                    repository.markTransactionReconciled(txn.id, provider.name, syncRes.externalReference)
+                    syncCacheManager.markAccountingSynced(txn.id, provider, syncRes.externalReference)
+                }
+                syncCacheManager.recordSyncRunResult(
+                    "Auto-synced ${syncRes.syncedCount} payment(s) to ${provider.displayName}"
+                )
+                repository.addSyncLog(
+                    provider = provider.name,
+                    action = "AUTO_SYNC",
+                    outletId = firstOutletId,
+                    outletName = firstOutletName,
+                    recordCount = syncRes.syncedCount.toLong(),
+                    totalAmountPaise = syncRes.totalAmountPaise,
+                    status = "SUCCESS",
+                    externalReference = syncRes.externalReference,
+                    message = "Auto-synced ${syncRes.syncedCount} payment(s) to ${provider.displayName}.",
+                )
+            }.onFailure { err ->
+                val reason = (err.localizedMessage ?: "Auto-sync failed").take(260)
+                eligibleTxns.forEach { txn ->
+                    syncCacheManager.markAccountingFailed(txn.id, provider, reason)
+                }
+                repository.addSyncLog(
+                    provider = provider.name,
+                    action = "AUTO_SYNC",
+                    outletId = firstOutletId,
+                    outletName = firstOutletName,
+                    recordCount = eligibleTxns.size.toLong(),
+                    totalAmountPaise = eligibleTxns.sumOf { it.amountPaise },
+                    status = "FAILED",
+                    externalReference = null,
+                    message = reason,
+                )
+            }
         }
     }
 
@@ -1315,6 +1528,12 @@ class PayChimeViewModel(
                 return@launch
             }
 
+            if (effectiveOfflineMode.value) {
+                pendingTxns.forEach { syncCacheManager.markAccountingPending(it, provider, "Queued offline for ${provider.displayName}") }
+                _bannerMessage.value = "Device offline. Cached ${pendingTxns.size} transaction(s) in DataStore for ${provider.displayName} auto-sync."
+                return@launch
+            }
+
             _busyAction.value = true
             val result = when (provider) {
                 AccountingProvider.QUICKBOOKS -> accountingService.pushTransactionsToQuickBooks(pendingTxns)
@@ -1325,7 +1544,9 @@ class PayChimeViewModel(
             result.onSuccess { syncRes ->
                 pendingTxns.take(syncRes.syncedCount).forEach { txn ->
                     repository.markTransactionReconciled(txn.id, provider.name, syncRes.externalReference)
+                    syncCacheManager.markAccountingSynced(txn.id, provider, syncRes.externalReference)
                 }
+                syncCacheManager.recordSyncRunResult(syncRes.message)
                 repository.addSyncLog(
                     provider = provider.name,
                     action = "API_PUSH_BATCH",
@@ -1339,6 +1560,10 @@ class PayChimeViewModel(
                 )
                 _bannerMessage.value = syncRes.message
             }.onFailure { err ->
+                val reason = (err.localizedMessage ?: "Sync failed").take(280)
+                pendingTxns.forEach { txn ->
+                    syncCacheManager.markAccountingFailed(txn.id, provider, reason)
+                }
                 repository.addSyncLog(
                     provider = provider.name,
                     action = "API_PUSH_BATCH",
@@ -1348,7 +1573,7 @@ class PayChimeViewModel(
                     totalAmountPaise = pendingTxns.sumOf { it.amountPaise },
                     status = "FAILED",
                     externalReference = null,
-                    message = (err.localizedMessage ?: "Sync failed").take(280),
+                    message = reason,
                 )
                 _bannerMessage.value = err.localizedMessage ?: "Accounting sync failed."
             }
@@ -1387,8 +1612,9 @@ class PayChimeViewModel(
 
     private fun buildNextInvoiceNumber(): String {
         val existingCount = (invoicesState.value as? UiState.Success)?.data?.size ?: 0
+        val nextSeq = lastInvoiceSeq.updateAndGet { prev -> maxOf(prev, existingCount) + 1 }
         val ym = SimpleDateFormat("yyMM", Locale.US).format(Date())
-        return "PC-$ym-${(existingCount + 1).toString().padStart(4, '0')}"
+        return "PC-$ym-${nextSeq.toString().padStart(4, '0')}"
     }
 
     private fun startOfTodayMs(): Long = Calendar.getInstance().apply {

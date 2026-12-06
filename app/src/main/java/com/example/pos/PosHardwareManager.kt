@@ -2,9 +2,11 @@ package com.example.pos
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
@@ -209,17 +211,21 @@ object PosHardwareManager {
      * Opens the native Android Print / Save-as-PDF dialog (works on Sunmi/PAX/Wi-Fi POS & any Android device).
      */
     fun printInvoicePdf(context: Context, invoice: TaxInvoice) {
-        val printManager = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: return
+        val activity = context.findActivity() ?: return
+        val printManager = activity.getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: return
         val jobName = "PayChime_Invoice_${invoice.invoiceNumber}"
-        printManager.print(
-            jobName,
-            SimplePdfPrintAdapter(jobName) { canvas ->
-                drawInvoicePage(canvas, invoice)
-            },
-            PrintAttributes.Builder()
-                .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
-                .build()
-        )
+        try {
+            printManager.print(
+                jobName,
+                SimplePdfPrintAdapter(jobName) { canvas ->
+                    drawInvoicePage(canvas, invoice)
+                },
+                PrintAttributes.Builder()
+                    .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
+                    .build()
+            )
+        } catch (_: Exception) {
+        }
     }
 
     fun printMonthlyTaxReportPdf(
@@ -227,17 +233,27 @@ object PosHardwareManager {
         outletScopeName: String,
         report: MonthlyTaxReport,
     ) {
-        val printManager = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: return
+        val activity = context.findActivity() ?: return
+        val printManager = activity.getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: return
         val jobName = "PayChime_GST_Report_${outletScopeName.replace(" ", "_")}"
-        printManager.print(
-            jobName,
-            SimplePdfPrintAdapter(jobName) { canvas ->
-                drawTaxReportPage(canvas, outletScopeName, report)
-            },
-            PrintAttributes.Builder()
-                .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
-                .build()
-        )
+        try {
+            printManager.print(
+                jobName,
+                SimplePdfPrintAdapter(jobName) { canvas ->
+                    drawTaxReportPage(canvas, outletScopeName, report)
+                },
+                PrintAttributes.Builder()
+                    .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
+                    .build()
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    private tailrec fun Context.findActivity(): Activity? = when (this) {
+        is Activity -> this
+        is ContextWrapper -> baseContext.findActivity()
+        else -> null
     }
 
     private fun drawInvoicePage(canvas: Canvas, invoice: TaxInvoice) {

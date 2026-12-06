@@ -23,11 +23,13 @@ import com.example.data.SettingsAndQueueStore
 import com.example.data.local.LocalTransactionEntity
 import com.example.data.local.PayChimeDatabase
 import com.example.tax.formatInr
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -172,7 +174,7 @@ object DailySummaryNotificationHelper {
         }.trim()
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_paychime)
             .setContentTitle(title)
             .setContentText(shortSummary)
             .setStyle(NotificationCompat.BigTextStyle().bigText(expandedBody))
@@ -217,10 +219,14 @@ class DailySummaryJobService : JobService() {
                         forceTomorrow = true,
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Daily summary background job error: ${e.message}")
             } finally {
-                jobFinished(params, false)
+                if (isActive) {
+                    jobFinished(params, false)
+                }
             }
         }
         return true
@@ -273,8 +279,13 @@ object DailySummaryScheduler {
             .setPersisted(true)
             .build()
 
-        val result = jobScheduler.schedule(jobInfo)
-        return result == JobScheduler.RESULT_SUCCESS
+        return try {
+            val result = jobScheduler.schedule(jobInfo)
+            result == JobScheduler.RESULT_SUCCESS
+        } catch (e: Exception) {
+            Log.w("DailySummaryScheduler", "Unable to schedule daily summary job: ${e.message}")
+            false
+        }
     }
 
     fun cancelDailySummary(context: Context) {

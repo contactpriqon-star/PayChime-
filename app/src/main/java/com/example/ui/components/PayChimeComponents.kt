@@ -410,8 +410,7 @@ fun TransactionRowCard(
                 IconButton(
                     onClick = onReplayClick,
                     modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .size(40.dp)
+                        .size(48.dp)
                         .testTag("replay_audio_${txn.id}"),
                 ) {
                     Icon(

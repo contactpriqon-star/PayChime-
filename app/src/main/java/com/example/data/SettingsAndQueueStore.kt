@@ -177,6 +177,13 @@ class SettingsAndQueueStore(context: Context) {
         }
     }
 
+    suspend fun clearOAuthPendingPkce() {
+        dataStore.edit { prefs ->
+            prefs[Keys.OAUTH_PENDING_STATE] = ""
+            prefs[Keys.OAUTH_PENDING_VERIFIER] = ""
+        }
+    }
+
     suspend fun saveQuickBooksSession(accessToken: String, refreshToken: String, realmId: String) {
         dataStore.edit { prefs ->
             prefs[Keys.QB_ACCESS_TOKEN] = accessToken

@@ -14,6 +14,7 @@ data class RoomSyncResult(
     val syncedCount: Int,
     val failedCount: Int,
     val syncedTransactions: List<Pair<LocalTransactionEntity, String>> = emptyList(),
+    val failedTransactions: List<Pair<LocalTransactionEntity, String>> = emptyList(),
 )
 
 class OfflineTransactionRepository(
@@ -71,7 +72,10 @@ class OfflineTransactionRepository(
      * query all historical and offline-pending records uniformly via Room date-range & outlet filters.
      */
     suspend fun cacheFirestoreTransactions(transactions: List<PaymentTransaction>) {
-        if (transactions.isEmpty()) return
+        if (transactions.isEmpty()) {
+            dao.clearAllSyncedMirrorRows()
+            return
+        }
         val entities = transactions.map { txn ->
             val canonicalLocalId = "fs_${txn.id}"
             LocalTransactionEntity(
@@ -99,6 +103,16 @@ class OfflineTransactionRepository(
                 dao.deleteDuplicateSyncedForDoc(docId = docId, keepLocalId = entity.localId)
             }
         }
+        // Remove stale synced rows that no longer exist in the current user's Firestore snapshot
+        // Guard against SQLite's 999 bind-parameter limit
+        val activeIds = transactions.map { it.id }
+        if (activeIds.size <= 900) {
+            dao.deleteSyncedNotIn(activeIds)
+        }
+    }
+
+    suspend fun clearSyncedMirrorOnSignOut() {
+        dao.clearAllSyncedMirrorRows()
     }
 
     /**
@@ -116,6 +130,7 @@ class OfflineTransactionRepository(
         var synced = 0
         var failed = 0
         val syncedPairs = mutableListOf<Pair<LocalTransactionEntity, String>>()
+        val failedPairs = mutableListOf<Pair<LocalTransactionEntity, String>>()
 
         for (item in pending) {
             try {
@@ -144,15 +159,19 @@ class OfflineTransactionRepository(
                     synced++
                     syncedPairs.add(item to docId)
                 }.onFailure { err ->
-                    dao.markSyncFailed(item.localId, (err.localizedMessage ?: "Sync error").take(200))
+                    val errMsg = (err.localizedMessage ?: "Sync error").take(200)
+                    dao.markSyncFailed(item.localId, errMsg)
                     failed++
+                    failedPairs.add(item to errMsg)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Failed syncing local Room txn ${item.localId}: ${e.message}")
-                dao.markSyncFailed(item.localId, (e.localizedMessage ?: "Sync exception").take(200))
+                val errMsg = (e.localizedMessage ?: "Sync exception").take(200)
+                dao.markSyncFailed(item.localId, errMsg)
                 failed++
+                failedPairs.add(item to errMsg)
             }
         }
 
@@ -160,6 +179,7 @@ class OfflineTransactionRepository(
             syncedCount = synced,
             failedCount = failed,
             syncedTransactions = syncedPairs,
+            failedTransactions = failedPairs,
         )
     }
 

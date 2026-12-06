@@ -1,5 +1,6 @@
 package com.example.accounting
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -361,50 +362,57 @@ class AccountingSyncService(
             return@withContext Result.failure(SecurityException("OAuth state mismatch; authorization rejected."))
         }
 
-        return@withContext when (provider) {
-            AccountingProvider.QUICKBOOKS -> {
-                val realmId = uri.getQueryParameter("realmId") ?: BuildConfig.QUICKBOOKS_REALM_ID
-                val resp = quickBooksOAuthApi.exchangeAuthCode(
-                    code = code,
-                    redirectUri = QB_REDIRECT_URI,
-                    clientId = BuildConfig.QUICKBOOKS_CLIENT_ID,
-                    codeVerifier = bundle.pendingPkceVerifier,
-                )
-                val body = resp.body()
-                if (resp.isSuccessful && !body?.accessToken.isNullOrBlank()) {
-                    settingsStore.saveQuickBooksSession(
-                        accessToken = body!!.accessToken!!,
-                        refreshToken = body.refreshToken.orEmpty(),
-                        realmId = realmId,
+        // Consume one-time state & PKCE verifier so callbacks cannot be replayed
+        settingsStore.clearOAuthPendingPkce()
+
+        return@withContext try {
+            when (provider) {
+                AccountingProvider.QUICKBOOKS -> {
+                    val realmId = uri.getQueryParameter("realmId") ?: BuildConfig.QUICKBOOKS_REALM_ID
+                    val resp = quickBooksOAuthApi.exchangeAuthCode(
+                        code = code,
+                        redirectUri = QB_REDIRECT_URI,
+                        clientId = BuildConfig.QUICKBOOKS_CLIENT_ID,
+                        codeVerifier = bundle.pendingPkceVerifier,
                     )
-                    Result.success("Connected QuickBooks Online (Realm $realmId).")
-                } else {
-                    Result.failure(IllegalStateException("QuickBooks token exchange failed (HTTP ${resp.code()})."))
+                    val body = resp.body()
+                    if (resp.isSuccessful && !body?.accessToken.isNullOrBlank()) {
+                        settingsStore.saveQuickBooksSession(
+                            accessToken = body!!.accessToken!!,
+                            refreshToken = body.refreshToken.orEmpty(),
+                            realmId = realmId,
+                        )
+                        Result.success("Connected QuickBooks Online (Realm $realmId).")
+                    } else {
+                        Result.failure(IllegalStateException("QuickBooks token exchange failed (HTTP ${resp.code()})."))
+                    }
+                }
+                AccountingProvider.XERO -> {
+                    val resp = xeroOAuthApi.exchangeAuthCode(
+                        code = code,
+                        redirectUri = XERO_REDIRECT_URI,
+                        clientId = BuildConfig.XERO_CLIENT_ID,
+                        codeVerifier = bundle.pendingPkceVerifier,
+                    )
+                    val body = resp.body()
+                    if (resp.isSuccessful && !body?.accessToken.isNullOrBlank()) {
+                        val token = body!!.accessToken!!
+                        val connResp = xeroApi.getConnections("Bearer $token")
+                        val tenant = connResp.body()?.firstOrNull()
+                        val tenantId = tenant?.tenantId ?: BuildConfig.XERO_TENANT_ID
+                        settingsStore.saveXeroSession(
+                            accessToken = token,
+                            refreshToken = body.refreshToken.orEmpty(),
+                            tenantId = tenantId,
+                        )
+                        Result.success("Connected Xero (${tenant?.tenantName ?: tenantId}).")
+                    } else {
+                        Result.failure(IllegalStateException("Xero token exchange failed (HTTP ${resp.code()})."))
+                    }
                 }
             }
-            AccountingProvider.XERO -> {
-                val resp = xeroOAuthApi.exchangeAuthCode(
-                    code = code,
-                    redirectUri = XERO_REDIRECT_URI,
-                    clientId = BuildConfig.XERO_CLIENT_ID,
-                    codeVerifier = bundle.pendingPkceVerifier,
-                )
-                val body = resp.body()
-                if (resp.isSuccessful && !body?.accessToken.isNullOrBlank()) {
-                    val token = body!!.accessToken!!
-                    val connResp = xeroApi.getConnections("Bearer $token")
-                    val tenant = connResp.body()?.firstOrNull()
-                    val tenantId = tenant?.tenantId ?: BuildConfig.XERO_TENANT_ID
-                    settingsStore.saveXeroSession(
-                        accessToken = token,
-                        refreshToken = body.refreshToken.orEmpty(),
-                        tenantId = tenantId,
-                    )
-                    Result.success("Connected Xero (${tenant?.tenantName ?: tenantId}).")
-                } else {
-                    Result.failure(IllegalStateException("Xero token exchange failed (HTTP ${resp.code()})."))
-                }
-            }
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException("${provider.displayName} OAuth callback failed: ${e.localizedMessage}"))
         }
     }
 
@@ -461,12 +469,14 @@ class AccountingSyncService(
                 )
             )
         var (accessToken, realmId) = creds
+        var currentRefreshToken = tokens.qbRefreshToken
 
         val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val batch = transactions.take(25)
         val createdIds = mutableListOf<String>()
         var syncedTotal = 0L
 
-        for (txn in transactions.take(25)) {
+        for (txn in batch) {
             val docDate = dateFmt.format(txn.createdAt?.toDate() ?: Date())
             val req = QbSalesReceiptRequest(
                 docNumber = "UPI-${txn.utrNumber.takeLast(8)}",
@@ -481,14 +491,15 @@ class AccountingSyncService(
             )
             try {
                 var resp = quickBooksApi.createSalesReceipt(realmId, "Bearer $accessToken", req)
-                if (resp.code() == 401 && tokens.qbRefreshToken.isNotBlank() && isConfiguredSecret(BuildConfig.QUICKBOOKS_CLIENT_ID)) {
+                if (resp.code() == 401 && currentRefreshToken.isNotBlank() && isConfiguredSecret(BuildConfig.QUICKBOOKS_CLIENT_ID)) {
                     val refreshed = quickBooksOAuthApi.refreshToken(
-                        refreshToken = tokens.qbRefreshToken,
+                        refreshToken = currentRefreshToken,
                         clientId = BuildConfig.QUICKBOOKS_CLIENT_ID,
                     ).body()
                     if (!refreshed?.accessToken.isNullOrBlank()) {
                         accessToken = refreshed!!.accessToken!!
-                        settingsStore.saveQuickBooksSession(accessToken, refreshed.refreshToken.orEmpty(), realmId)
+                        currentRefreshToken = refreshed.refreshToken?.takeIf { it.isNotBlank() } ?: currentRefreshToken
+                        settingsStore.saveQuickBooksSession(accessToken, currentRefreshToken, realmId)
                         resp = quickBooksApi.createSalesReceipt(realmId, "Bearer $accessToken", req)
                     }
                 }
@@ -496,12 +507,34 @@ class AccountingSyncService(
                 if (resp.isSuccessful) {
                     createdIds.add(resp.body()?.salesReceipt?.id ?: "QB-${txn.utrNumber.takeLast(6)}")
                     syncedTotal += txn.amountPaise
+                } else if (createdIds.isNotEmpty()) {
+                    // Return partial success so already-created QuickBooks receipts are marked reconciled
+                    return@withContext Result.success(
+                        AccountingSyncResult(
+                            syncedCount = createdIds.size,
+                            totalAmountPaise = syncedTotal,
+                            externalReference = createdIds.first(),
+                            message = "Synced ${createdIds.size}/${batch.size} receipts to QuickBooks before HTTP ${resp.code()}.",
+                            apiExecuted = true,
+                        )
+                    )
                 } else {
                     return@withContext Result.failure(
                         IllegalStateException("QuickBooks API HTTP ${resp.code()}: verify OAuth token and Realm ID.")
                     )
                 }
             } catch (e: Exception) {
+                if (createdIds.isNotEmpty()) {
+                    return@withContext Result.success(
+                        AccountingSyncResult(
+                            syncedCount = createdIds.size,
+                            totalAmountPaise = syncedTotal,
+                            externalReference = createdIds.first(),
+                            message = "Synced ${createdIds.size}/${batch.size} receipts before network interruption.",
+                            apiExecuted = true,
+                        )
+                    )
+                }
                 return@withContext Result.failure(
                     IllegalStateException("QuickBooks network error: ${e.localizedMessage}")
                 )
@@ -565,7 +598,8 @@ class AccountingSyncService(
                 ).body()
                 if (!refreshed?.accessToken.isNullOrBlank()) {
                     accessToken = refreshed!!.accessToken!!
-                    settingsStore.saveXeroSession(accessToken, refreshed.refreshToken.orEmpty(), tenantId)
+                    val nextRefresh = refreshed.refreshToken?.takeIf { it.isNotBlank() } ?: tokens.xeroRefreshToken
+                    settingsStore.saveXeroSession(accessToken, nextRefresh, tenantId)
                     resp = xeroApi.createInvoices(
                         bearerToken = "Bearer $accessToken",
                         tenantId = tenantId,
@@ -633,10 +667,11 @@ class AccountingSyncService(
                 type = mimeType
                 putExtra(Intent.EXTRA_STREAM, uri)
                 putExtra(Intent.EXTRA_SUBJECT, "PayChime ${provider.displayName} Reconciliation Batch")
+                clipData = ClipData.newRawUri(fileName, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             val chooser = Intent.createChooser(shareIntent, "Export to ${provider.displayName}").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(chooser)
             Result.success(fileName)
@@ -674,9 +709,11 @@ class AccountingSyncService(
         transactions.filter { it.status != "REFUNDED" }.forEach { txn ->
             val date = dateFmt.format(txn.createdAt?.toDate() ?: Date())
             val amt = String.format(Locale.US, "%.2f", txn.amountPaise / 100.0)
-            val memo = "${txn.outletName} | ${txn.upiApp} | UTR ${txn.utrNumber}"
-            sb.appendLine("TRNS\tDEPOSIT\t$date\tUndeposited Funds\t${txn.payerName}\t$amt\t${txn.utrNumber}\t$memo")
-            sb.appendLine("SPL\tDEPOSIT\t$date\tUPI Sales Income\t${txn.payerName}\t-$amt\t${txn.utrNumber}\t$memo")
+            val payer = sanitizeIifField(txn.payerName)
+            val utr = sanitizeIifField(txn.utrNumber)
+            val memo = sanitizeIifField("${txn.outletName} | ${txn.upiApp} | UTR ${txn.utrNumber}")
+            sb.appendLine("TRNS\tDEPOSIT\t$date\tUndeposited Funds\t$payer\t$amt\t$utr\t$memo")
+            sb.appendLine("SPL\tDEPOSIT\t$date\tUPI Sales Income\t$payer\t-$amt\t$utr\t$memo")
             sb.appendLine("ENDTRNS")
         }
         return sb.toString()
@@ -693,11 +730,26 @@ class AccountingSyncService(
             val invNum = linked?.invoiceNumber ?: "UPI-${index + 1}-${txn.utrNumber.takeLast(6)}"
             val amt = String.format(Locale.US, "%.2f", txn.amountPaise / 100.0)
             val taxType = if (linked != null) "GST ${linked.taxRateBps / 100}%" else "Tax Exempt"
-            val desc = "UPI Receipt via ${txn.upiApp} (${txn.outletName})".replace(",", " ")
-            val contact = txn.payerName.replace(",", " ")
-            sb.appendLine("$contact,$invNum,$date,$date,$desc,1,$amt,200,$taxType,${txn.outletName.replace(",", " ")},${txn.utrNumber}")
+            val desc = escapeCsvField("UPI Receipt via ${txn.upiApp} (${txn.outletName})")
+            val contact = escapeCsvField(txn.payerName)
+            val outlet = escapeCsvField(txn.outletName)
+            val safeInvNum = escapeCsvField(invNum)
+            val safeUtr = escapeCsvField(txn.utrNumber)
+            sb.appendLine("$contact,$safeInvNum,$date,$date,$desc,1,$amt,200,$taxType,$outlet,$safeUtr")
         }
         return sb.toString()
+    }
+
+    private fun sanitizeIifField(raw: String): String {
+        val cleaned = raw.replace(Regex("[\\t\\r\\n]+"), " ").trim()
+        return if (cleaned.firstOrNull() in setOf('=', '+', '-', '@')) "'$cleaned" else cleaned
+    }
+
+    private fun escapeCsvField(raw: String): String {
+        val cleaned = raw.replace(Regex("[\\r\\n]+"), " ").trim()
+        val safeFormula = if (cleaned.firstOrNull() in setOf('=', '+', '-', '@')) "'$cleaned" else cleaned
+        val escaped = safeFormula.replace("\"", "\"\"")
+        return if (escaped.contains(',') || escaped.contains('"')) "\"$escaped\"" else escaped
     }
 
     private fun generatePkceVerifier(): String = generateRandomToken(48)

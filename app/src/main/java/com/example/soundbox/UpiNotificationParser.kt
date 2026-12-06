@@ -100,13 +100,14 @@ object UpiNotificationParser {
                 ?.joinToString(" ") { it.replaceFirstChar { ch -> ch.titlecase(Locale.ROOT) } }
             ?: "UPI Customer"
 
-        val utr = UTR_REGEX.find(combined)?.groupValues?.getOrNull(1)
-            ?: "UPI${System.currentTimeMillis().toString().takeLast(10)}"
+        val extractedUtr = UTR_REGEX.find(combined)?.groupValues?.getOrNull(1)
+        val now = System.currentTimeMillis()
+        val utr = extractedUtr ?: "UPI${now.toString().takeLast(10)}"
 
         val upiApp = knownApp ?: inferAppFromText(lower)
 
-        val now = System.currentTimeMillis()
-        val dedupKey = "${amountPaise}|${extractedPayer.lowercase(Locale.ROOT)}|${utr.takeLast(8)}"
+        val stableRef = extractedUtr?.takeLast(8) ?: "${upiApp.lowercase(Locale.ROOT)}|${combined.hashCode()}"
+        val dedupKey = "${amountPaise}|${extractedPayer.lowercase(Locale.ROOT)}|$stableRef"
         val previous = recentSignatures[dedupKey]
         if (!allowGenericText && previous != null && (now - previous) < DEDUP_WINDOW_MS) {
             return null

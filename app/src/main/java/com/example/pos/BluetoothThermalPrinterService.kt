@@ -235,6 +235,9 @@ class BluetoothThermalPrinterService(context: Context) {
         } catch (_: SecurityException) {
         }
         _isScanning.value = false
+        if (_connectionState.value is PrinterConnectionState.Scanning) {
+            _connectionState.value = PrinterConnectionState.Idle
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -314,7 +317,7 @@ class BluetoothThermalPrinterService(context: Context) {
         out.write(DOUBLE_SIZE_ON)
         out.write("PAYCHIME POS\n".toByteArray(Charsets.US_ASCII))
         out.write(NORMAL_SIZE)
-        out.write("${outletName.ifBlank { "MERCHANT COUNTER" }.uppercase()}\n".toByteArray(Charsets.US_ASCII))
+        out.write("${sanitizeAscii(outletName.ifBlank { "MERCHANT COUNTER" }.uppercase())}\n".toByteArray(Charsets.US_ASCII))
         out.write(BOLD_OFF)
         out.write("$divider\n".toByteArray(Charsets.US_ASCII))
         out.write(ALIGN_LEFT)
@@ -443,15 +446,27 @@ class BluetoothThermalPrinterService(context: Context) {
 
     @SuppressLint("MissingPermission")
     private fun openRfcommSocket(device: BluetoothDevice): BluetoothSocket {
+        val secure = device.createRfcommSocketToServiceRecord(SPP_UUID)
         return try {
-            val secure = device.createRfcommSocketToServiceRecord(SPP_UUID)
             secure.connect()
             secure
         } catch (_: IOException) {
+            try {
+                secure.close()
+            } catch (_: IOException) {
+            }
             // Fallback for 58mm thermal printers requiring insecure RFCOMM SPP channels
             val insecure = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
-            insecure.connect()
-            insecure
+            try {
+                insecure.connect()
+                insecure
+            } catch (e: IOException) {
+                try {
+                    insecure.close()
+                } catch (_: IOException) {
+                }
+                throw e
+            }
         }
     }
 
@@ -484,8 +499,9 @@ class BluetoothThermalPrinterService(context: Context) {
 
     @SuppressLint("MissingPermission")
     private fun BluetoothDevice.toThermalPrinterDevice(fallbackName: String? = null): ThermalPrinterDevice {
+        val safeAddr = address ?: "00:00:00:00:00:00"
         val resolvedName = (fallbackName ?: try { name } catch (_: SecurityException) { null })
-            ?.ifBlank { null } ?: "Bluetooth Device (${address.takeLast(5)})"
+            ?.ifBlank { null } ?: "Bluetooth Device (${safeAddr.takeLast(5)})"
         val majorClass = try {
             bluetoothClass?.majorDeviceClass
         } catch (_: SecurityException) {

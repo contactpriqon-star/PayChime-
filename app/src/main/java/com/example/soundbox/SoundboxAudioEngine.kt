@@ -11,62 +11,29 @@ import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
-import android.speech.tts.TextToSpeech
 import android.util.Log
 import com.example.data.model.ChimePreset
 import com.example.data.model.SoundboxSettings
-import com.example.data.model.VoiceLanguage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
 
-class SoundboxAudioEngine(context: Context) {
+class SoundboxAudioEngine(
+    context: Context,
+    val ttsService: PaymentAnnouncementTtsService = PaymentAnnouncementTtsService(context),
+) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    @Volatile
-    private var tts: TextToSpeech? = null
-
-    @Volatile
-    private var ttsReady = false
-
-    @Volatile
-    private var pendingAnnouncement: Pair<String, SoundboxSettings>? = null
+    val ttsStatus: StateFlow<TtsStatusSnapshot> = ttsService.status
 
     private var activeMediaPlayer: MediaPlayer? = null
-
-    init {
-        initTts()
-    }
-
-    private fun initTts() {
-        try {
-            tts = TextToSpeech(appContext) { status ->
-                ttsReady = status == TextToSpeech.SUCCESS
-                if (ttsReady) {
-                    tts?.setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
-                    val queued = pendingAnnouncement
-                    if (queued != null) {
-                        pendingAnnouncement = null
-                        dispatchSpeech(queued.first, queued.second)
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "TTS initialization failed: ${e.message}")
-        }
-    }
 
     fun announcePayment(
         amountPaise: Long,
@@ -85,8 +52,13 @@ class SoundboxAudioEngine(context: Context) {
             playChime(settings.chimePreset, settings.customAudioUri)
 
             if (settings.voiceEnabled) {
-                delay(520L)
-                speakAnnouncement(amountPaise, payerName, upiApp, settings)
+                delay(480L)
+                ttsService.announcePaymentConfirmation(
+                    amountPaise = amountPaise,
+                    payerName = payerName,
+                    upiApp = upiApp,
+                    settings = settings,
+                )
             }
         }
     }
@@ -94,6 +66,15 @@ class SoundboxAudioEngine(context: Context) {
     fun previewChime(preset: ChimePreset, customUri: String = "") {
         scope.launch {
             playChime(preset, customUri)
+        }
+    }
+
+    fun previewVoiceAnnouncement(settings: SoundboxSettings) {
+        scope.launch {
+            if (settings.boostVolume) {
+                boostMusicStreamIfMuted()
+            }
+            ttsService.previewVoiceAnnouncement(settings)
         }
     }
 
@@ -199,46 +180,6 @@ class SoundboxAudioEngine(context: Context) {
         }
     }
 
-    private fun speakAnnouncement(
-        amountPaise: Long,
-        payerName: String,
-        upiApp: String,
-        settings: SoundboxSettings,
-    ) {
-        val lang: VoiceLanguage = settings.voiceLanguage
-        val rupeesWhole = amountPaise / 100L
-        val paiseRem = amountPaise % 100L
-        val spokenAmount = if (paiseRem == 0L) "$rupeesWhole" else "$rupeesWhole.${paiseRem.toString().padStart(2, '0')}"
-
-        val cleanPayer = payerName.ifBlank { "customer" }
-        val message = when (lang) {
-            VoiceLanguage.ENGLISH_IN ->
-                "Received $spokenAmount ${lang.rupeesWord} ${lang.fromWord} $cleanPayer on $upiApp."
-            else ->
-                "${lang.receivedPrefix} $spokenAmount ${lang.rupeesWord}, $cleanPayer ${lang.fromWord}."
-        }
-
-        if (!ttsReady || tts == null) {
-            pendingAnnouncement = message to settings
-            return
-        }
-        dispatchSpeech(message, settings)
-    }
-
-    private fun dispatchSpeech(message: String, settings: SoundboxSettings) {
-        val engine = tts ?: return
-        val locale = Locale.forLanguageTag(settings.voiceLanguage.localeTag)
-        val availability = engine.isLanguageAvailable(locale)
-        if (availability >= TextToSpeech.LANG_AVAILABLE) {
-            engine.language = locale
-        } else {
-            engine.language = Locale("en", "IN")
-        }
-        engine.setSpeechRate(settings.speechRate.coerceIn(0.6f, 1.5f))
-        engine.setPitch(1.02f)
-        engine.speak(message, TextToSpeech.QUEUE_FLUSH, null, "paychime_${System.currentTimeMillis()}")
-    }
-
     private fun boostMusicStreamIfMuted() {
         try {
             val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
@@ -279,9 +220,7 @@ class SoundboxAudioEngine(context: Context) {
     fun release() {
         activeMediaPlayer?.release()
         activeMediaPlayer = null
-        tts?.stop()
-        tts?.shutdown()
-        tts = null
+        ttsService.release()
     }
 
     companion object {

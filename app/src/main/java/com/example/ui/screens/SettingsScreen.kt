@@ -79,6 +79,7 @@ import com.example.notifications.DailySummaryScheduler
 import com.example.pos.PosHardwareManager
 import com.example.pos.PrinterConnectionState
 import com.example.soundbox.SoundboxEventBus
+import com.example.soundbox.TtsEngineState
 import com.example.tax.formatInr
 import com.example.tax.formatTaxRate
 import com.example.ui.components.StatusPill
@@ -86,6 +87,8 @@ import com.example.ui.components.formatTimestamp
 import com.example.ui.theme.StatusLiveGreen
 import com.example.ui.theme.StatusOfflineAmber
 import com.example.viewmodel.PayChimeViewModel
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun SettingsScreen(
@@ -105,6 +108,10 @@ fun SettingsScreen(
     val audioOutputs by viewModel.audioOutputs.collectAsStateWithLifecycle()
     val accountingTokens by viewModel.accountingTokens.collectAsStateWithLifecycle()
     val dailySummaryScheduled by viewModel.dailySummaryScheduled.collectAsStateWithLifecycle()
+    val syncCacheSummary by viewModel.syncCacheSummary.collectAsStateWithLifecycle()
+    val offlineQueue by viewModel.offlineQueue.collectAsStateWithLifecycle()
+    val isOffline by viewModel.effectiveOfflineMode.collectAsStateWithLifecycle()
+    val ttsStatus by viewModel.ttsStatus.collectAsStateWithLifecycle()
     val busy by viewModel.busyAction.collectAsStateWithLifecycle()
 
     val outlets = (outletsState as? UiState.Success)?.data.orEmpty()
@@ -281,12 +288,31 @@ fun SettingsScreen(
 
                     SettingSwitchRow(
                         title = "Voice Amount Announcement (TTS)",
-                        subtitle = "Speak received amount, payer name, and UPI app aloud",
+                        subtitle = "Android TextToSpeech announces received amount, payer name, and UPI app in real time",
                         checked = settings.voiceEnabled,
                         onCheckedChange = viewModel::toggleVoiceEnabled,
                     )
 
                     if (settings.voiceEnabled) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("Android TTS Engine", style = MaterialTheme.typography.labelLarge)
+                            val ttsHealthy = ttsStatus.state == TtsEngineState.READY ||
+                                ttsStatus.state == TtsEngineState.SPEAKING
+                            StatusPill(
+                                label = "${ttsStatus.state.label} • ${ttsStatus.activeLocale}",
+                                containerColor = if (ttsHealthy) {
+                                    StatusLiveGreen.copy(alpha = 0.16f)
+                                } else {
+                                    StatusOfflineAmber.copy(alpha = 0.16f)
+                                },
+                                contentColor = if (ttsHealthy) StatusLiveGreen else StatusOfflineAmber,
+                            )
+                        }
+
                         Text("Announcement Language", style = MaterialTheme.typography.labelMedium)
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(VoiceLanguage.entries) { lang ->
@@ -303,13 +329,24 @@ fun SettingsScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text("Voice Speed", style = MaterialTheme.typography.bodySmall)
-                            Text("${String.format("%.1f", settings.speechRate)}x", style = MaterialTheme.typography.labelSmall)
+                            Text("${String.format(Locale.US, "%.1f", settings.speechRate)}x", style = MaterialTheme.typography.labelSmall)
                         }
                         Slider(
                             value = settings.speechRate,
                             onValueChange = viewModel::updateSpeechRate,
                             valueRange = 0.7f..1.4f,
                         )
+
+                        FilledTonalButton(
+                            onClick = { viewModel.testVoiceAnnouncement() },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("test_tts_voice_button"),
+                        ) {
+                            Icon(Icons.Filled.VolumeUp, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Test Payment Voice Confirmation")
+                        }
                     }
 
                     SettingSwitchRow(
@@ -419,16 +456,82 @@ fun SettingsScreen(
                 }
             }
 
-            // 2. Offline Mode & Local Room Database Resilience
+            // 2. Offline Mode & DataStore + Room Sync Status Cache
             item {
-                SettingsSectionCard(title = "Offline Room Database & Sync", icon = Icons.Filled.CloudOff) {
+                val pendingFs = maxOf(offlineQueue.size, syncCacheSummary.pendingFirestoreCount)
+                val pendingAcc = syncCacheSummary.pendingAccountingCount + syncCacheSummary.failedCount
+                SettingsSectionCard(title = "Offline DataStore & Room Sync Cache", icon = Icons.Filled.CloudOff) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Cache Status", style = MaterialTheme.typography.titleSmall)
+                        StatusPill(
+                            label = if (isOffline) {
+                                "OFFLINE CACHING"
+                            } else if (pendingFs > 0 || pendingAcc > 0) {
+                                "${pendingFs + pendingAcc} PENDING"
+                            } else {
+                                "ALL SYNCED"
+                            },
+                            containerColor = if (!isOffline && pendingFs == 0 && pendingAcc == 0) {
+                                StatusLiveGreen.copy(alpha = 0.16f)
+                            } else {
+                                StatusOfflineAmber.copy(alpha = 0.16f)
+                            },
+                            contentColor = if (!isOffline && pendingFs == 0 && pendingAcc == 0) {
+                                StatusLiveGreen
+                            } else {
+                                StatusOfflineAmber
+                            },
+                        )
+                    }
+
                     SettingSwitchRow(
                         title = "Force Offline Mode",
-                        subtitle = "Store UPI transactions locally in Room SQLite; voice alerts continue and sync automatically to Firestore on reconnect",
+                        subtitle = "Cache transaction payloads in Room SQLite and sync statuses in DataStore; auto-syncs to Firestore & QuickBooks/Xero on reconnect",
                         checked = settings.offlineModeEnabled,
                         onCheckedChange = viewModel::toggleOfflineMode,
                         testTag = "offline_mode_switch",
                     )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        StatusPill(
+                            label = "Firestore Pending: $pendingFs",
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                        StatusPill(
+                            label = "QB/Xero Pending: $pendingAcc",
+                            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                        )
+                    }
+
+                    if (syncCacheSummary.lastAutoSyncAtMs > 0L) {
+                        Text(
+                            text = "Last sync: ${formatTimestamp(Date(syncCacheSummary.lastAutoSyncAtMs))}" +
+                                if (syncCacheSummary.lastSyncSummary.isNotBlank()) " • ${syncCacheSummary.lastSyncSummary}" else "",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    FilledTonalButton(
+                        onClick = { viewModel.flushOfflineQueueNow() },
+                        enabled = !busy && !isOffline,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("sync_datastore_cache_button"),
+                    ) {
+                        Icon(Icons.Filled.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Sync Cached Firestore & Accounting Queue Now")
+                    }
                 }
             }
 
